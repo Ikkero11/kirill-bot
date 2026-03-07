@@ -7,7 +7,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 import database
-from scheduler import setup_scheduler, get_week_parity  # импортируем функцию чётности
+from scheduler import setup_scheduler, get_week_parity
 from database import (
     add_goal_to_pool,
     get_today_goals,
@@ -33,31 +33,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Токен берётся из переменной окружения
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не установлен")
 
-# Инициализация базы данных
 database.init_db()
 
 # --- Вспомогательные функции ---
-def get_week_parity(dt: date) -> str:
-    week_num = dt.isocalendar()[1]
-    return 'odd' if week_num % 2 == 1 else 'even'
-
 def parse_date(text: str) -> date:
-    """Парсит дату из текста (поддерживает русский язык)."""
     parsed = dateparser.parse(text, languages=['ru'])
     if parsed:
         return parsed.date()
     return None
 
-# --- Обработчики команд со слешем ---
+# --- Обработчики команд со слешем (без изменений, они уже были) ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Привет! Я Кирилл – твой личный помощник.\n"
-        "Я помогу тебе не забывать о делах, следить за расписанием и прогрессом.\n"
         "В какое время ты хочешь получать утреннюю сводку? (например, 07:30)"
     )
     context.user_data['awaiting_time'] = True
@@ -187,10 +179,8 @@ async def del_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("ID должно быть числом.")
 
 async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработчик команды /schedule для просмотра расписания."""
     user_id = update.effective_user.id
     if not context.args:
-        # Без аргументов - расписание на сегодня
         target_date = date.today()
         week_parity = get_week_parity(target_date)
         schedule = get_user_schedule(user_id, target_date.weekday(), week_parity)
@@ -204,13 +194,10 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     param = ' '.join(context.args).lower()
-    # Попытка распознать как день недели
     weekdays = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
     if param in weekdays:
         day_index = weekdays.index(param)
-        # Для дня недели берём ближайшую такую дату? Или просто показываем шаблон без даты?
-        # Покажем просто список уроков на этот день без привязки к конкретной дате (тип недели both)
-        schedule = get_user_schedule(user_id, day_index, None)  # без учёта чётности
+        schedule = get_user_schedule(user_id, day_index, None)
         msg = f"📅 Расписание на {param}:\n"
         if schedule:
             for subject, time in schedule:
@@ -220,7 +207,6 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg)
         return
 
-    # Попытка распознать как дату
     target_date = parse_date(param)
     if target_date:
         week_parity = get_week_parity(target_date)
@@ -236,7 +222,7 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("❌ Не могу распознать. Используй:\n/schedule — сегодня\n/schedule завтра\n/schedule понедельник\n/schedule 2025-03-15")
 
-# --- Функции для отображения (сегодня/завтра с задачами) ---
+# --- Функции для отображения сегодня/завтра ---
 async def today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     today_date = date.today()
@@ -300,7 +286,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
-    # --- Состояния ---
+    # --- Обработка состояний (должна быть первой) ---
+    
     # Ожидание времени после /start
     if context.user_data.get('awaiting_time'):
         try:
@@ -325,7 +312,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['awaiting_time'] = False
         return
 
-    # Ожидание текста рецепта (после +рецепт)
+    # Ожидание текста рецепта
     if context.user_data.get('awaiting_recipe_name'):
         recipe_name = context.user_data['awaiting_recipe_name']
         recipe_text = update.message.text
@@ -334,35 +321,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         del context.user_data['awaiting_recipe_name']
         return
 
-    # Ожидание многострочного ввода расписания (после +расписание день)
-    if context.user_data.get('awaiting_schedule_day'):
+    # Ожидание многострочного ввода расписания (ИСПРАВЛЕНО)
+    if context.user_data.get('awaiting_schedule_day') is not None:
         day_index = context.user_data['awaiting_schedule_day']
         lines = text.split('\n')
         added = 0
+        errors = []
         for line in lines:
             line = line.strip()
             if not line:
                 continue
-            # Формат: "8:30 математика"
+            # Разделяем на время и предмет
             parts = line.split(maxsplit=1)
             if len(parts) < 2:
-                await update.message.reply_text(f"❌ Пропущена строка: «{line}» – должно быть время и предмет.")
+                errors.append(f"Строка «{line}» – должно быть время и предмет")
                 continue
-            time_str = parts[0]
-            subject = parts[1]
-            # Проверка времени
+            time_str, subject = parts[0], parts[1]
+            # Проверка формата времени
             try:
                 datetime.strptime(time_str, '%H:%M')
             except ValueError:
-                await update.message.reply_text(f"❌ Неправильное время «{time_str}» в строке: {line}. Пропущено.")
+                errors.append(f"Неправильное время «{time_str}» в строке: {line}")
                 continue
             add_schedule_item(user_id, day_index, subject, time_str, 'both')
             added += 1
+        if errors:
+            await update.message.reply_text("⚠️ Некоторые строки не добавлены:\n" + "\n".join(errors))
         await update.message.reply_text(f"✅ Добавлено {added} уроков.")
         del context.user_data['awaiting_schedule_day']
         return
 
-    # --- Быстрые команды ---
+    # --- Быстрые команды (если нет активных состояний) ---
     lower_text = text.lower()
 
     # 1. Добавление дела
@@ -418,12 +407,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Нет незавершённых дел с тегом «{arg}» и нет цели с таким текстом.")
         return
 
-    # 3. Добавление расписания (многострочное)
+    # 3. Добавление расписания (команда)
     if text.startswith('+расписание'):
-        parts = text[11:].strip().split(maxsplit=1)
-        if len(parts) < 1:
+        # Более надёжный способ извлечения дня
+        rest = text[len('+расписание'):].strip()
+        if not rest:
             await update.message.reply_text("❌ Укажи день недели после +расписание")
             return
+        # Разделяем на первое слово (день)
+        parts = rest.split(maxsplit=1)
         day_name = parts[0].lower()
         weekdays = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
         if day_name not in weekdays:
@@ -431,26 +423,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         day_index = weekdays.index(day_name)
         context.user_data['awaiting_schedule_day'] = day_index
-        await update.message.reply_text(f"Отправь список уроков для {day_name}, каждый с новой строки в формате:\n8:30 Математика\n9:10 Русский язык...\n(можно отправить несколько строк одним сообщением)")
+        await update.message.reply_text(
+            f"Отправь список уроков для {day_name}, каждый с новой строки в формате:\n"
+            "8:30 Математика\n9:10 Русский язык...\n"
+            "(можно отправить несколько строк одним сообщением)"
+        )
         return
 
     # 4. Команда "расписание ..." (просмотр)
     if lower_text.startswith('расписание'):
-        # Убираем слово "расписание" и получаем параметр
         param = text[10:].strip().lower()
-        if not param:
-            # Если нет параметра, показываем сегодня
-            target_date = date.today()
-        elif param == 'сегодня':
+        if not param or param == 'сегодня':
             target_date = date.today()
         elif param == 'завтра':
             target_date = date.today() + timedelta(days=1)
         else:
-            # Проверяем, не день ли недели
             weekdays = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
             if param in weekdays:
                 day_index = weekdays.index(param)
-                schedule = get_user_schedule(user_id, day_index, None)  # без чётности
+                schedule = get_user_schedule(user_id, day_index, None)
                 msg = f"📅 Расписание на {param}:\n"
                 if schedule:
                     for subject, time in schedule:
@@ -460,13 +451,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(msg)
                 return
             else:
-                # Пытаемся распарсить дату
                 target_date = parse_date(param)
                 if not target_date:
                     await update.message.reply_text("❌ Не могу распознать. Примеры: расписание сегодня, расписание понедельник, расписание 2 марта")
                     return
-
-        # Если дошли до сюда, target_date определён (сегодня, завтра или конкретная дата)
+        # Если дошли сюда, target_date определён
         week_parity = get_week_parity(target_date)
         schedule = get_user_schedule(user_id, target_date.weekday(), week_parity)
         msg = f"📅 Расписание на {target_date.strftime('%d.%m.%Y')}:\n"
@@ -545,16 +534,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• «прогресс предмет» – прогресс\n"
         "• «+рецепт название» – начать сохранение рецепта\n"
         "• «рецепт название» – получить рецепт\n"
-        "• «расписание ...» – показать расписание (сегодня/завтра/день/дата)\n"
+        "• «расписание ...» – показать расписание\n"
         "• «+расписание понедельник» – добавить уроки\n\n"
         "Для настроек используй команды с /: /start, /setnorm, /addgoal, /holiday, /week, /my_schedule, /del_schedule"
     )
 
-# --- Запуск бота ---
 def main():
     application = Application.builder().token(BOT_TOKEN).build()
 
-    # Команды со слешем
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("setnorm", set_norm))
     application.add_handler(CommandHandler("progress", progress))
@@ -566,12 +553,10 @@ def main():
     application.add_handler(CommandHandler("week", week))
     application.add_handler(CommandHandler("my_schedule", my_schedule))
     application.add_handler(CommandHandler("del_schedule", del_schedule))
-    application.add_handler(CommandHandler("schedule", schedule_command))  # для /schedule
+    application.add_handler(CommandHandler("schedule", schedule_command))
 
-    # Обработчик всех текстовых сообщений
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # Планировщик
     setup_scheduler(application.bot)
 
     logger.info("Бот Кирилл запущен и готов к работе")
