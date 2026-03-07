@@ -82,6 +82,17 @@ def init_db():
                 description TEXT
             )
         ''')
+        # индивидуальное расписание пользователя
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS user_schedule (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                day_of_week INTEGER NOT NULL,  -- 0-6 (пн=0, вс=6)
+                subject TEXT NOT NULL,
+                start_time TEXT,                -- в формате 'HH:MM'
+                week_type TEXT DEFAULT 'both'    -- 'both', 'odd', 'even'
+            )
+        ''')
         conn.commit()
 
 # --- Работа с задачами ---
@@ -334,6 +345,68 @@ def is_holiday(user_id, check_date):
         ''', (user_id, check_date.isoformat(), check_date.isoformat()))
         row = cursor.fetchone()
         return row[0] if row else None
+
+# --- Индивидуальное расписание пользователя ---
+def add_schedule_item(user_id, day_of_week, subject, start_time=None, week_type='both'):
+    """Добавляет один урок в расписание пользователя."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO user_schedule (user_id, day_of_week, subject, start_time, week_type)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (user_id, day_of_week, subject, start_time, week_type))
+        conn.commit()
+        return cursor.lastrowid
+
+def get_user_schedule(user_id, day_of_week, week_parity=None):
+    """
+    Возвращает список уроков пользователя на конкретный день.
+    Если week_parity задан ('odd'/'even'), возвращаются только уроки с соответствующим week_type или 'both'.
+    Результат: список кортежей (subject, start_time)
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if week_parity:
+            cursor.execute('''
+                SELECT subject, start_time FROM user_schedule
+                WHERE user_id = ? AND day_of_week = ? AND (week_type = ? OR week_type = 'both')
+                ORDER BY start_time
+            ''', (user_id, day_of_week, week_parity))
+        else:
+            cursor.execute('''
+                SELECT subject, start_time FROM user_schedule
+                WHERE user_id = ? AND day_of_week = ?
+                ORDER BY start_time
+            ''', (user_id, day_of_week))
+        return cursor.fetchall()
+
+def delete_user_schedule_item(user_id, item_id):
+    """Удаляет конкретный урок по его ID."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM user_schedule WHERE user_id = ? AND id = ?', (user_id, item_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
+def clear_user_schedule(user_id):
+    """Удаляет всё расписание пользователя."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM user_schedule WHERE user_id = ?', (user_id,))
+        conn.commit()
+        return cursor.rowcount
+
+def get_all_user_schedule(user_id):
+    """Возвращает всё расписание пользователя (для просмотра)."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT id, day_of_week, subject, start_time, week_type
+            FROM user_schedule
+            WHERE user_id = ?
+            ORDER BY day_of_week, start_time
+        ''', (user_id,))
+        return cursor.fetchall()
 
 # --- Настройки пользователя ---
 def set_user_notification_time(user_id, time_str):
