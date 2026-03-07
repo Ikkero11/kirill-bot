@@ -41,6 +41,47 @@ def init_db():
                 UNIQUE(user_id, subject)
             )
         ''')
+        # пул ежедневных целей
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS daily_goals_pool (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                text TEXT NOT NULL,
+                enabled INTEGER DEFAULT 1
+            )
+        ''')
+        # история назначений целей
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS daily_goal_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                goal_id INTEGER NOT NULL,
+                assigned_date DATE NOT NULL,
+                completed INTEGER DEFAULT 0,
+                FOREIGN KEY(goal_id) REFERENCES daily_goals_pool(id)
+            )
+        ''')
+        # рецепты
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS recipes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                UNIQUE(user_id, name)
+            )
+        ''')
+        # каникулы
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS holidays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                start_date DATE NOT NULL,
+                end_date DATE NOT NULL,
+                description TEXT
+            )
+        ''')
         conn.commit()
 
 # --- Работа с задачами ---
@@ -147,6 +188,152 @@ def get_progress(user_id, subject):
         if row:
             return {'target': row[0], 'current': row[1]}
         return None
+
+# --- Работа с ежедневными целями ---
+def add_goal_to_pool(user_id, goal_type, text):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO daily_goals_pool (user_id, type, text)
+            VALUES (?, ?, ?)
+        ''', (user_id, goal_type, text))
+        conn.commit()
+        return cursor.lastrowid
+
+def get_available_goals(user_id, goal_type, exclude_days=2):
+    """
+    Возвращает список (id, text) целей заданного типа,
+    которые не назначались последние exclude_days дней.
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT goal_id FROM daily_goal_history
+            WHERE user_id = ? AND assigned_date >= date('now', '-' || ? || ' days')
+        ''', (user_id, exclude_days))
+        recent = [row[0] for row in cursor.fetchall()]
+
+        if recent:
+            placeholders = ','.join(['?'] * len(recent))
+            query = f'''
+                SELECT id, text FROM daily_goals_pool
+                WHERE user_id = ? AND type = ? AND enabled = 1
+                AND id NOT IN ({placeholders})
+            '''
+            params = [user_id, goal_type] + recent
+        else:
+            query = '''
+                SELECT id, text FROM daily_goals_pool
+                WHERE user_id = ? AND type = ? AND enabled = 1
+            '''
+            params = [user_id, goal_type]
+
+        cursor.execute(query, params)
+        return cursor.fetchall()
+
+def assign_daily_goals(user_id):
+    """Назначает цели на сегодня (3 лёгкие, 2 средние, 1 объёмная)."""
+    assigned = {'easy': [], 'medium': [], 'hard': []}
+    today = date.today().isoformat()
+    goals_needed = {'easy': 3, 'medium': 2, 'hard': 1}
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        for goal_type, needed in goals_needed.items():
+            available = get_available_goals(user_id, goal_type)
+            if len(available) < needed:
+                # Если не хватает, берём любые из этого типа
+                cursor.execute('''
+                    SELECT id, text FROM daily_goals_pool
+                    WHERE user_id = ? AND type = ? AND enabled = 1
+                ''', (user_id, goal_type))
+                available = cursor.fetchall()
+            selected = available[:needed]
+            for goal_id, text in selected:
+                cursor.execute('''
+                    INSERT INTO daily_goal_history (user_id, goal_id, assigned_date)
+                    VALUES (?, ?, ?)
+                ''', (user_id, goal_id, today))
+                assigned[goal_type].append(text)
+        conn.commit()
+    return assigned
+
+def get_today_goals(user_id):
+    """Возвращает цели, назначенные на сегодня, с их статусом."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT g.type, g.text, h.completed
+            FROM daily_goal_history h
+            JOIN daily_goals_pool g ON h.goal_id = g.id
+            WHERE h.user_id = ? AND h.assigned_date = date('now')
+        ''', (user_id,))
+        rows = cursor.fetchall()
+        goals = {'easy': [], 'medium': [], 'hard': []}
+        for goal_type, text, completed in rows:
+            goals[goal_type].append({'text': text, 'completed': completed})
+        return goals
+
+def mark_goal_completed(user_id, goal_text):
+    """Отмечает цель выполненной (по тексту, в рамках сегодняшнего дня)."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE daily_goal_history
+            SET completed = 1
+            WHERE user_id = ? AND assigned_date = date('now')
+            AND goal_id IN (SELECT id FROM daily_goals_pool WHERE text = ?)
+        ''', (user_id, goal_text))
+        conn.commit()
+        return cursor.rowcount > 0
+
+# --- Рецепты ---
+def add_recipe(user_id, name, text):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO recipes (user_id, name, text)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, name) DO UPDATE SET text = excluded.text
+        ''', (user_id, name.lower(), text))
+        conn.commit()
+
+def get_recipe(user_id, name):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT text FROM recipes
+            WHERE user_id = ? AND name = ?
+        ''', (user_id, name.lower()))
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+def get_all_recipe_names(user_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT name FROM recipes WHERE user_id = ? ORDER BY name', (user_id,))
+        return [row[0] for row in cursor.fetchall()]
+
+# --- Каникулы ---
+def add_holiday(user_id, start_date, end_date, description=''):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO holidays (user_id, start_date, end_date, description)
+            VALUES (?, ?, ?, ?)
+        ''', (user_id, start_date.isoformat(), end_date.isoformat(), description))
+        conn.commit()
+
+def is_holiday(user_id, check_date):
+    """Возвращает описание каникул, если дата попадает в период, иначе None."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT description FROM holidays
+            WHERE user_id = ? AND start_date <= ? AND end_date >= ?
+        ''', (user_id, check_date.isoformat(), check_date.isoformat()))
+        row = cursor.fetchone()
+        return row[0] if row else None
 
 # --- Настройки пользователя ---
 def set_user_notification_time(user_id, time_str):
